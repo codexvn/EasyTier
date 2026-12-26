@@ -40,6 +40,7 @@ struct PreparedMember {
     virtual_ipv4: Option<String>,
     allocated_ipv4: Option<String>,
     override_config: Option<String>,
+    peer_urls_override: Option<String>,
     credential_id: Option<String>,
     acl_group_secret: Option<String>,
 }
@@ -104,6 +105,7 @@ fn prepare_intent(intent: CentralNetworkIntent) -> Result<PreparedIntent, Centra
                 .then(|| compiled.network_config.virtual_ipv4.clone())
                 .flatten(),
             override_config: member.config_override.as_ref().map(json).transpose()?,
+            peer_urls_override: member.peer_urls_override.as_ref().map(json).transpose()?,
             credential_id: member.credential_id.clone(),
             acl_group_secret: member.acl_group_secret.clone(),
         });
@@ -498,9 +500,9 @@ async fn persist_intent(
             r#"
             INSERT INTO network_members (
                 user_id, network_id, id, device_id, hostname_override,
-                virtual_ipv4, allocated_ipv4, override_config, credential_id,
-                acl_group_secret, create_time, update_time
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                virtual_ipv4, allocated_ipv4, override_config, peer_urls_override,
+                credential_id, acl_group_secret, create_time, update_time
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(prepared.intent.user_id)
@@ -511,6 +513,7 @@ async fn persist_intent(
         .bind(&member.virtual_ipv4)
         .bind(&member.allocated_ipv4)
         .bind(&member.override_config)
+        .bind(&member.peer_urls_override)
         .bind(&member.credential_id)
         .bind(&member.acl_group_secret)
         .bind(now)
@@ -655,11 +658,12 @@ async fn load_intent(
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     );
     let member_rows: Vec<MemberRow> = sqlx::query_as(
         r#"
         SELECT allocated_ipv4, id, device_id, hostname_override, virtual_ipv4,
-            override_config, credential_id, acl_group_secret
+            override_config, peer_urls_override, credential_id, acl_group_secret
         FROM network_members
         WHERE user_id = ? AND network_id = ?
         ORDER BY id
@@ -680,6 +684,7 @@ async fn load_intent(
                 hostname,
                 virtual_ipv4,
                 override_config,
+                peer_urls_override,
                 credential_id,
                 acl_group_secret,
             )| {
@@ -698,6 +703,15 @@ async fn load_intent(
                         .map_err(|error| {
                             CentralIntentError::InvalidStoredData(format!(
                                 "invalid member override: {error}"
+                            ))
+                        })?,
+                    peer_urls_override: peer_urls_override
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .map_err(|error| {
+                            CentralIntentError::InvalidStoredData(format!(
+                                "invalid member peer URLs override: {error}"
                             ))
                         })?,
                     credential_id,
@@ -746,6 +760,7 @@ mod tests {
             virtual_ipv4: None,
             allocated_ipv4: None,
             config_override: None,
+            peer_urls_override: None,
             credential_id: credential_id.map(str::to_owned),
             acl_group_secret: None,
         }
@@ -1136,5 +1151,61 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn member_peer_urls_override_round_trips_inherit_manual_and_standalone() {
+        let db = Db::memory_db().await;
+        let user_id = db.auto_create_user("peer-override-db").await.unwrap().id;
+        let network_id = Uuid::new_v4();
+        let devices = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        register_devices(&db, user_id, &devices).await;
+
+        let mut inherit_member = member(1, devices[0], None);
+        inherit_member.peer_urls_override = None;
+        let mut manual_member = member(2, devices[1], None);
+        manual_member.peer_urls_override = Some(vec![
+            "tcp://10.0.0.1:11010".to_owned(),
+            "udp://10.0.0.2:11010".to_owned(),
+        ]);
+        let mut standalone_member = member(3, devices[2], None);
+        standalone_member.peer_urls_override = Some(Vec::new());
+
+        let candidate = CentralNetworkIntent {
+            id: network_id,
+            user_id,
+            display_name: "PeerOverride".to_owned(),
+            network_name: format!("peer-override-{network_id}"),
+            network_secret: "network-secret".to_owned(),
+            mode: NetworkMode::Manual {
+                peer_urls: vec!["tcp://public.example.com:11010".to_owned()],
+            },
+            virtual_cidr: Some("10.42.0.0/24".to_owned()),
+            secure_mode: false,
+            members: vec![inherit_member, manual_member, standalone_member],
+            credentials: Vec::new(),
+            acl_policy: None,
+        };
+
+        db.save_central_network_intent(candidate).await.unwrap();
+        let loaded = db
+            .load_central_network_intent(user_id, network_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let by_device: HashMap<_, _> = loaded
+            .members
+            .iter()
+            .map(|m| (m.device_id.as_str(), m.peer_urls_override.clone()))
+            .collect();
+        assert_eq!(by_device[devices[0].to_string().as_str()], None);
+        assert_eq!(
+            by_device[devices[1].to_string().as_str()],
+            Some(vec![
+                "tcp://10.0.0.1:11010".to_owned(),
+                "udp://10.0.0.2:11010".to_owned(),
+            ])
+        );
+        assert_eq!(by_device[devices[2].to_string().as_str()], Some(Vec::new()));
     }
 }

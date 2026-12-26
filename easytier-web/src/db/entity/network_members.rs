@@ -23,6 +23,8 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub override_config: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
+    pub peer_urls_override: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
     pub credential_id: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub acl_group_secret: Option<String>,

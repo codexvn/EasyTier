@@ -28,7 +28,8 @@ const hasDerpPeer = computed(() => {
     const peerUrls = network.value?.networking_method === 'PublicServer'
         ? [network.value.public_server_url ?? '']
         : (network.value?.peer_urls ?? []);
-    return peerUrls.some((peerUrl) => peerUrl.trim().toLowerCase().startsWith('derp://'));
+    const memberPeerUrls = (members.value ?? []).flatMap((member) => member.peer_urls_override ?? []);
+    return [...peerUrls, ...memberPeerUrls].some((peerUrl) => peerUrl.trim().toLowerCase().startsWith('derp://'));
 });
 const temporaryMembersEnabled = computed(() => !!network.value?.secure_mode && !hasDerpPeer.value);
 const temporaryMembersHint = computed(() => {
@@ -181,6 +182,8 @@ const editingMember = ref<CentralNetworkMember | undefined>(undefined);
 const editMemberForm = ref({ hostname_override: '', virtual_ipv4: '' });
 const editProxyCidrs = ref<string[]>([]);
 const proxyCidrInput = ref('');
+const editOverridePeers = ref(false);
+const editPeerUrls = ref<string[]>([]);
 const savingMember = ref(false);
 
 // Normalize user input into a network CIDR: a bare host address expands to
@@ -237,6 +240,8 @@ const openEditMember = (member: CentralNetworkMember) => {
     };
     editProxyCidrs.value = [...(member.proxy_cidrs ?? [])];
     proxyCidrInput.value = '';
+    editOverridePeers.value = member.peer_urls_override != null;
+    editPeerUrls.value = [...(member.peer_urls_override ?? [])];
     candidateCidrs.value = undefined;
     editMemberVisible.value = true;
     loadCandidateCidrs(member);
@@ -291,6 +296,9 @@ const saveMember = async () => {
             hostname_override: editMemberForm.value.hostname_override.trim(),
             virtual_ipv4: editMemberForm.value.virtual_ipv4.trim(),
             proxy_cidrs: [...editProxyCidrs.value],
+            peer_urls_override: editOverridePeers.value
+                ? editPeerUrls.value.map((url) => url.trim()).filter(Boolean)
+                : null,
         });
         editMemberVisible.value = false;
         await loadAll();
@@ -957,9 +965,11 @@ const switchTab = async (tab: string) => {
                                 <span v-else class="muted">—</span>
                             </template>
                         </Column>
-                        <Column :header="t('web.console.manage')" style="width: 8rem">
+                        <Column :header="t('web.console.manage')" style="width: 9rem">
                             <template #body="{ data }">
                                 <div class="flex items-center gap-1">
+                                    <i v-if="data.peer_urls_override != null" class="pi pi-sitemap override-marker"
+                                        v-tooltip.top="t('web.network_detail.has_peer_override')"></i>
                                     <i v-if="data.has_override" class="pi pi-sliders-h override-marker"
                                         v-tooltip.top="t('web.network_detail.has_override')"></i>
                                     <Button icon="pi pi-chart-line" text rounded severity="secondary"
@@ -1003,6 +1013,8 @@ const switchTab = async (tab: string) => {
                                 <span v-if="member.error_msg" class="text-xs text-red-500 break-words" :title="member.error_msg">{{ member.error_msg }}</span>
                             </div>
                             <div class="member-actions">
+                                <span v-if="member.peer_urls_override != null" class="pi pi-sitemap override-marker"
+                                    v-tooltip.top="t('web.network_detail.has_peer_override')"></span>
                                 <span v-if="member.has_override" class="pi pi-sliders override-marker"
                                     v-tooltip.top="t('web.network_detail.has_override')"></span>
                                 <Button icon="pi pi-chart-line" text rounded severity="secondary"
@@ -1314,6 +1326,25 @@ const switchTab = async (tab: string) => {
                                         @keydown.enter.prevent="onProxyCidrEnter" />
                                     <Button icon="pi pi-plus" :label="t('web.common.add')" severity="secondary" outlined size="small"
                                         :aria-label="t('web.common.add')" @click="addProxyCidr" />
+                                </div>
+                            </div>
+
+                            <div class="flex flex-col gap-2">
+                                <div class="flex items-center justify-between gap-2">
+                                    <div class="flex items-center">
+                                        <label for="edit-override-peers">{{ t('web.network_detail.peer_urls_override') }}</label>
+                                        <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('web.network_detail.peer_urls_override_hint')"></span>
+                                    </div>
+                                    <InputSwitch inputId="edit-override-peers" v-model="editOverridePeers" />
+                                </div>
+                                <div v-if="!editOverridePeers" class="text-xs muted">
+                                    {{ t('web.network_detail.peer_urls_override_inherit') }}
+                                </div>
+                                <div v-else class="flex flex-col gap-2 p-fluid">
+                                    <UrlListInput id="edit-peer-urls" v-model="editPeerUrls" :protos="protos" :derp-map-api="api"
+                                        defaultUrl="tcp://:11010" :add-label="t('add_initial_node')"
+                                        :placeholder="t('initial_node_placeholder')" />
+                                    <div class="text-xs muted">{{ t('web.network_detail.peer_urls_override_standalone_hint') }}</div>
                                 </div>
                             </div>
                         </div>

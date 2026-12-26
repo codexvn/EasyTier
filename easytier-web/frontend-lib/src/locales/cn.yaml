@@ -584,6 +584,11 @@ web:
     gateway_followed: 初始节点仅保留控制台接入点，成员配置将跟随接入点地址自动更新
     advanced_config: 高级配置
     has_override: 该成员已配置高级覆盖
+    has_peer_override: 该成员已覆盖初始节点
+    peer_urls_override: 覆盖初始节点
+    peer_urls_override_hint: 开启后使用此处列表替代网络级初始节点设置；关闭则继承网络设置
+    peer_urls_override_inherit: 当前继承网络级初始节点设置
+    peer_urls_override_standalone_hint: 留空列表表示该成员以独立模式运行（不主动连接任何初始节点）
     identity_ignored: 网络名称与密码由网络设置统一管理，本次修改将被忽略
     reset_default: 恢复默认
     config_reset: 已恢复默认编译配置

@@ -584,6 +584,11 @@ web:
     gateway_followed: The initial-node list keeps only the console gateway; member configs follow the gateway URL automatically
     advanced_config: Advanced Config
     has_override: This member has an advanced override
+    has_peer_override: This member overrides initial nodes
+    peer_urls_override: Override Initial Nodes
+    peer_urls_override_hint: Replace the network-level initial nodes for this member; turn off to inherit network settings
+    peer_urls_override_inherit: Inheriting network-level initial node settings
+    peer_urls_override_standalone_hint: Leave the list empty to run this member in standalone mode (no initial peers)
     identity_ignored: Network name and secret are owned by the network settings; those edits are ignored
     reset_default: Reset to Default
     config_reset: Member reset to default compilation
