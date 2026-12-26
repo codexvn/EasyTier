@@ -49,7 +49,7 @@ mod tests {
         let manager = SchemaManager::new(&db);
         Migration.up(&manager).await.unwrap();
         let network = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 db.get_database_backend(),
                 "SELECT config_defaults FROM networks WHERE id = 'network'".to_owned(),
             ))
@@ -61,7 +61,7 @@ mod tests {
             "{\"values\":{},\"set_fields\":[],\"clear_fields\":[]}"
         );
         let member = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 db.get_database_backend(),
                 "SELECT override_config, override_patch, override_inherit_fields FROM network_members WHERE id = 'member'".to_owned(),
             ))
