@@ -111,12 +111,26 @@ pub struct AddMembersReq {
     pub ttl_seconds: Option<u32>,
 }
 
+fn deserialize_optional_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct UpdateMemberReq {
     pub hostname_override: Option<String>,
     pub virtual_ipv4: Option<String>,
     pub proxy_cidrs: Option<Vec<String>>,
     pub enabled: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub peer_urls_override: Option<Option<Vec<String>>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -182,6 +196,7 @@ pub struct MemberInfo {
     pub error_msg: Option<String>,
     pub has_override: bool,
     pub proxy_cidrs: Vec<String>,
+    pub peer_urls_override: Option<Vec<String>>,
     pub temporary: bool,
     pub enabled: bool,
     pub credential_id: Option<String>,
@@ -601,7 +616,7 @@ impl CentralNetworkService {
                 "device_ids must not be empty".into(),
             ));
         }
-        if request.temporary && intent.mode.has_derp_peer() {
+        if request.temporary && intent.has_derp_peer() {
             return Err(CentralNetworkServiceError::Invalid(
                 "temporary members are not supported for DERP networks".into(),
             ));
@@ -659,6 +674,7 @@ impl CentralNetworkService {
                 config_override: None,
                 config_override_patch: None,
                 config_override_inherit_fields: BTreeSet::new(),
+                peer_urls_override: None,
                 credential_id,
                 acl_group_secret: (!request.temporary && intent.acl_policy.is_some())
                     .then(random_secret),
@@ -709,6 +725,14 @@ impl CentralNetworkService {
             config.proxy_cidrs = proxy_cidrs;
             member.config_override = Some(config);
             sync_member_credential_proxy_cidrs(&mut intent, position)?;
+        }
+        if let Some(peer_urls_override) = request.peer_urls_override {
+            intent.members[position].peer_urls_override = peer_urls_override.map(|urls| {
+                urls.into_iter()
+                    .map(|url| url.trim().to_owned())
+                    .filter(|url| !url.is_empty())
+                    .collect()
+            });
         }
         self.persist(intent).await?;
         self.member_info(user_id, network_id, device_id).await
@@ -876,7 +900,7 @@ impl CentralNetworkService {
     ) -> Result<NetworkCredentialInfo, CentralNetworkServiceError> {
         let _mutation = self.mutation_lock.lock().await;
         let mut intent = self.load(user_id, network_id).await?;
-        if intent.mode.has_derp_peer() {
+        if intent.has_derp_peer() {
             return Err(CentralNetworkServiceError::Invalid(
                 "credentials are not supported for DERP networks".into(),
             ));
@@ -1099,6 +1123,7 @@ impl CentralNetworkService {
                 .as_ref()
                 .map(|config| config.proxy_cidrs.clone())
                 .unwrap_or_default(),
+            peer_urls_override: member.peer_urls_override.clone(),
             temporary: member.credential_id.is_some(),
             enabled: member.enabled,
             credential_id: member.credential_id.clone(),
@@ -3622,5 +3647,280 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn member_peer_urls_override_update_preserve_standalone_and_clear() {
+        use easytier::common::config::NetworkingMethod;
+        use easytier_core::management::remote_client::{PersistentConfig as _, Storage as _};
+
+        let (service, user_id, _) = service().await;
+        let device_a = Uuid::new_v4();
+        let device_b = Uuid::new_v4();
+        for device_id in [device_a, device_b] {
+            register_device(&service, user_id, device_id).await;
+        }
+        let mut settings = standalone_settings();
+        settings.networking_method = "Manual".to_owned();
+        settings.peer_urls = vec!["tcp://public-relay.example.com:11010".to_owned()];
+        let network = service
+            .create_network(user_id, settings, None)
+            .await
+            .unwrap();
+        let network_id = Uuid::parse_str(&network.network_id).unwrap();
+        service
+            .add_members(
+                user_id,
+                network_id,
+                AddMembersReq {
+                    device_ids: vec![device_a.to_string(), device_b.to_string()],
+                    temporary: false,
+                    ttl_seconds: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Set per-member initial node override (with whitespace and blank entry).
+        let updated = service
+            .update_member(
+                user_id,
+                network_id,
+                device_a,
+                UpdateMemberReq {
+                    peer_urls_override: Some(Some(vec![
+                        "  tcp://10.0.0.1:11010  ".to_owned(),
+                        "   ".to_owned(),
+                    ])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.peer_urls_override,
+            Some(vec!["tcp://10.0.0.1:11010".to_owned()])
+        );
+        let cfg_a = service
+            .db
+            .get_network_config((user_id, device_a), &network_id.to_string())
+            .await
+            .unwrap()
+            .unwrap()
+            .get_network_config()
+            .unwrap();
+        let cfg_b = service
+            .db
+            .get_network_config((user_id, device_b), &network_id.to_string())
+            .await
+            .unwrap()
+            .unwrap()
+            .get_network_config()
+            .unwrap();
+        assert_eq!(
+            cfg_a.networking_method,
+            Some(NetworkingMethod::Manual as i32)
+        );
+        assert_eq!(cfg_a.peer_urls, vec!["tcp://10.0.0.1:11010".to_owned()]);
+        assert_eq!(
+            cfg_b.peer_urls,
+            vec!["tcp://public-relay.example.com:11010".to_owned()]
+        );
+
+        // Partial update omitting peer_urls_override in JSON preserves the existing override.
+        let partial_req: UpdateMemberReq =
+            serde_json::from_str(r#"{"hostname_override":"node-a"}"#).unwrap();
+        assert_eq!(partial_req.peer_urls_override, None);
+        let after_partial = service
+            .update_member(user_id, network_id, device_a, partial_req)
+            .await
+            .unwrap();
+        assert_eq!(after_partial.hostname_override.as_deref(), Some("node-a"));
+        assert_eq!(
+            after_partial.peer_urls_override,
+            Some(vec!["tcp://10.0.0.1:11010".to_owned()])
+        );
+
+        // Invalid override URL is rejected and keeps persisted state untouched.
+        assert!(matches!(
+            service
+                .update_member(
+                    user_id,
+                    network_id,
+                    device_a,
+                    UpdateMemberReq {
+                        peer_urls_override: Some(Some(vec!["bogus://bad:11010".to_owned()])),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(CentralNetworkServiceError::Invalid(_))
+        ));
+        let listed = service.list_members(user_id, network_id).await.unwrap();
+        let member_a = listed
+            .members
+            .iter()
+            .find(|m| m.device_id == device_a.to_string())
+            .unwrap();
+        assert_eq!(
+            member_a.peer_urls_override,
+            Some(vec!["tcp://10.0.0.1:11010".to_owned()])
+        );
+
+        // Explicit empty list switches only this member to Standalone.
+        let standalone_req: UpdateMemberReq =
+            serde_json::from_str(r#"{"peer_urls_override":[]}"#).unwrap();
+        let after_standalone = service
+            .update_member(user_id, network_id, device_a, standalone_req)
+            .await
+            .unwrap();
+        assert_eq!(after_standalone.peer_urls_override, Some(Vec::new()));
+        let cfg_a_standalone = service
+            .db
+            .get_network_config((user_id, device_a), &network_id.to_string())
+            .await
+            .unwrap()
+            .unwrap()
+            .get_network_config()
+            .unwrap();
+        assert_eq!(
+            cfg_a_standalone.networking_method,
+            Some(NetworkingMethod::Standalone as i32)
+        );
+        assert!(cfg_a_standalone.peer_urls.is_empty());
+
+        // Explicit JSON null clears the override back to inheriting network peers.
+        let clear_req: UpdateMemberReq =
+            serde_json::from_str(r#"{"peer_urls_override":null}"#).unwrap();
+        assert_eq!(clear_req.peer_urls_override, Some(None));
+        let after_clear = service
+            .update_member(user_id, network_id, device_a, clear_req)
+            .await
+            .unwrap();
+        assert_eq!(after_clear.peer_urls_override, None);
+        let cfg_a_inherited = service
+            .db
+            .get_network_config((user_id, device_a), &network_id.to_string())
+            .await
+            .unwrap()
+            .unwrap()
+            .get_network_config()
+            .unwrap();
+        assert_eq!(
+            cfg_a_inherited.networking_method,
+            Some(NetworkingMethod::Manual as i32)
+        );
+        assert_eq!(
+            cfg_a_inherited.peer_urls,
+            vec!["tcp://public-relay.example.com:11010".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn member_derp_peer_override_enforces_credential_restrictions() {
+        let (service, user_id, _) = service().await;
+        let device_a = Uuid::new_v4();
+        let device_b = Uuid::new_v4();
+        for device_id in [device_a, device_b] {
+            register_device(&service, user_id, device_id).await;
+        }
+        let mut settings = standalone_settings();
+        settings.networking_method = "Manual".to_owned();
+        settings.peer_urls = vec!["tcp://public-relay.example.com:11010".to_owned()];
+        settings.secure_mode = Some(true);
+        let network = service
+            .create_network(user_id, settings, Some("MeshSecret123456".to_owned()))
+            .await
+            .unwrap();
+        let network_id = Uuid::parse_str(&network.network_id).unwrap();
+        service
+            .add_members(
+                user_id,
+                network_id,
+                AddMembersReq {
+                    device_ids: vec![device_a.to_string()],
+                    temporary: false,
+                    ttl_seconds: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Existing credential blocks setting a DERP peer override on a member.
+        let cred = service
+            .generate_credential(
+                user_id,
+                network_id,
+                GenerateCredentialReq {
+                    ttl_seconds: 3600,
+                    credential_id: Some("cred-1".to_owned()),
+                    reusable: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            service
+                .update_member(
+                    user_id,
+                    network_id,
+                    device_a,
+                    UpdateMemberReq {
+                        peer_urls_override: Some(Some(vec![
+                            "derp://relay.example.com:443".to_owned()
+                        ])),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(CentralNetworkServiceError::Invalid(_))
+        ));
+
+        // After revoking credentials, setting a DERP peer override succeeds and
+        // blocks subsequent credential generation and temporary member additions.
+        service
+            .revoke_credential(user_id, network_id, &cred.credential_id)
+            .await
+            .unwrap();
+        service
+            .update_member(
+                user_id,
+                network_id,
+                device_a,
+                UpdateMemberReq {
+                    peer_urls_override: Some(Some(vec!["derp://relay.example.com:443".to_owned()])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            service
+                .generate_credential(
+                    user_id,
+                    network_id,
+                    GenerateCredentialReq {
+                        ttl_seconds: 3600,
+                        credential_id: Some("cred-2".to_owned()),
+                        reusable: true,
+                    },
+                )
+                .await,
+            Err(CentralNetworkServiceError::Invalid(_))
+        ));
+        assert!(matches!(
+            service
+                .add_members(
+                    user_id,
+                    network_id,
+                    AddMembersReq {
+                        device_ids: vec![device_b.to_string()],
+                        temporary: true,
+                        ttl_seconds: Some(3600),
+                    },
+                )
+                .await,
+            Err(CentralNetworkServiceError::Invalid(_))
+        ));
     }
 }

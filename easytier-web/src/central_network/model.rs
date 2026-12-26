@@ -24,6 +24,10 @@ pub struct CentralNetworkIntent {
 }
 
 impl CentralNetworkIntent {
+    pub fn has_derp_peer(&self) -> bool {
+        self.mode.has_derp_peer() || self.members.iter().any(NetworkMemberIntent::has_derp_peer)
+    }
+
     pub fn remove_device(&mut self, device_id: Uuid) -> bool {
         let removed_members: Vec<_> = self
             .members
@@ -119,6 +123,8 @@ pub struct NetworkMemberIntent {
     pub config_override_patch: Option<NetworkConfigPatch>,
     #[serde(default)]
     pub config_override_inherit_fields: BTreeSet<NetworkConfigField>,
+    #[serde(default)]
+    pub peer_urls_override: Option<Vec<String>>,
     pub credential_id: Option<String>,
     /// HMAC material for permanent administrator group proofs. Temporary
     /// members authenticate their groups through their credential grant and
@@ -133,6 +139,18 @@ pub struct NetworkMemberIntent {
 
 fn member_enabled_by_default() -> bool {
     true
+}
+
+impl NetworkMemberIntent {
+    pub fn has_derp_peer(&self) -> bool {
+        self.peer_urls_override
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .any(|peer_url| {
+                url::Url::parse(peer_url).is_ok_and(|peer_url| peer_url.scheme() == "derp")
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -90,7 +90,8 @@ pub enum CompileError {
 pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, CompileError> {
     validate_network(intent)?;
     let (networking_method, public_server_url, peer_urls) = compile_mode(&intent.mode)?;
-    let has_derp_peer = intent.mode.has_derp_peer();
+    let mode_has_derp_peer = intent.mode.has_derp_peer();
+    let has_derp_peer = intent.has_derp_peer();
     let shared = NetworkConfig {
         instance_id: Some(intent.id.to_string()),
         network_name: Some(intent.network_name.clone()),
@@ -98,7 +99,7 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
         networking_method: Some(networking_method as i32),
         public_server_url,
         peer_urls,
-        secure_mode: if has_derp_peer {
+        secure_mode: if mode_has_derp_peer {
             Some(SecureModeConfig {
                 enabled: intent.secure_mode,
                 ..Default::default()
@@ -111,7 +112,7 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
         },
         ..Default::default()
     };
-    if intent.members.is_empty() && has_derp_peer {
+    if mode_has_derp_peer {
         validate_member_config(&shared)
             .map_err(|error| CompileError::InvalidDerp(format!("{error:#}")))?;
     }
@@ -173,6 +174,25 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                 acl: acl.get(&member.id).cloned().flatten(),
                 ..shared.clone()
             };
+            if let Some(peer_urls_override) = member.peer_urls_override.as_deref() {
+                let (override_method, override_public_server_url, override_peer_urls) =
+                    compile_member_peer_urls(peer_urls_override)?;
+                base_config.networking_method = Some(override_method as i32);
+                base_config.public_server_url = override_public_server_url;
+                base_config.peer_urls = override_peer_urls;
+                base_config.peers = Vec::new();
+                if member.has_derp_peer() {
+                    base_config.secure_mode = Some(SecureModeConfig {
+                        enabled: intent.secure_mode,
+                        ..Default::default()
+                    });
+                } else {
+                    base_config.secure_mode = intent.secure_mode.then(|| SecureModeConfig {
+                        enabled: true,
+                        ..Default::default()
+                    });
+                }
+            }
             if let Some(credential) = credential {
                 base_config.network_secret = None;
                 base_config.secure_mode = Some(SecureModeConfig {
@@ -317,6 +337,21 @@ fn compile_mode(
             Ok((NetworkingMethod::Manual, None, vec![peer_url.clone()]))
         }
     }
+}
+
+fn compile_member_peer_urls(
+    peer_urls: &[String],
+) -> Result<(NetworkingMethod, Option<String>, Vec<String>), CompileError> {
+    if peer_urls.is_empty() {
+        return Ok((NetworkingMethod::Standalone, None, Vec::new()));
+    }
+    for peer_url in peer_urls {
+        validate_url(peer_url)?;
+    }
+    let mut peer_urls = peer_urls.to_vec();
+    peer_urls.sort();
+    peer_urls.dedup();
+    Ok((NetworkingMethod::Manual, None, peer_urls))
 }
 
 fn validate_url(value: &str) -> Result<(), CompileError> {
@@ -897,6 +932,7 @@ mod tests {
             config_override: None,
             config_override_patch: None,
             config_override_inherit_fields: Default::default(),
+            peer_urls_override: None,
             credential_id: credential_id.map(str::to_owned),
             acl_group_secret: credential_id
                 .is_none()
@@ -1566,5 +1602,157 @@ mod tests {
         assert_eq!(permanent.network_config.dhcpv6, None);
         assert_eq!(permanent.network_config.dhcp_ipv6_cidr, None);
         assert!(permanent.network_config.acl.is_some());
+    }
+
+    #[test]
+    fn member_peer_urls_override_replaces_network_peers_and_keeps_siblings_inheriting() {
+        for mode in [
+            NetworkMode::Manual {
+                peer_urls: vec!["tcp://public-relay.example.com:11010".to_owned()],
+            },
+            NetworkMode::PublicServer {
+                url: "tcp://public.easytier.top:11010".to_owned(),
+            },
+            NetworkMode::Gateway {
+                peer_url: "tcp://console-gateway.example.com:22020".to_owned(),
+            },
+        ] {
+            let mut candidate = intent();
+            candidate.mode = mode.clone();
+            candidate.members[1].peer_urls_override = Some(vec![
+                "udp://10.0.0.2:11010".to_owned(),
+                "tcp://10.0.0.1:11010".to_owned(),
+                "tcp://10.0.0.1:11010".to_owned(),
+            ]);
+            // Stale peer_urls in config_override must not bypass peer_urls_override.
+            candidate.members[1].config_override = Some(NetworkConfig {
+                peer_urls: vec!["tcp://stale.example.com:11010".to_owned()],
+                ..Default::default()
+            });
+
+            let compiled = compile(&candidate).unwrap();
+            let overridden = compiled
+                .members
+                .iter()
+                .find(|member| member.device_id == DEVICE_A.to_string())
+                .unwrap();
+            let inherited = compiled
+                .members
+                .iter()
+                .find(|member| member.device_id == DEVICE_B.to_string())
+                .unwrap();
+
+            assert_eq!(
+                overridden.network_config.networking_method,
+                Some(NetworkingMethod::Manual as i32)
+            );
+            assert_eq!(overridden.network_config.public_server_url, None);
+            assert_eq!(
+                overridden.network_config.peer_urls,
+                vec![
+                    "tcp://10.0.0.1:11010".to_owned(),
+                    "udp://10.0.0.2:11010".to_owned(),
+                ]
+            );
+            assert!(overridden.network_config.peers.is_empty());
+
+            match mode {
+                NetworkMode::PublicServer { url } => {
+                    assert_eq!(
+                        inherited.network_config.networking_method,
+                        Some(NetworkingMethod::PublicServer as i32)
+                    );
+                    assert_eq!(inherited.network_config.public_server_url, Some(url));
+                    assert!(inherited.network_config.peer_urls.is_empty());
+                }
+                NetworkMode::Manual { peer_urls } => {
+                    assert_eq!(
+                        inherited.network_config.networking_method,
+                        Some(NetworkingMethod::Manual as i32)
+                    );
+                    assert_eq!(inherited.network_config.peer_urls, peer_urls);
+                }
+                NetworkMode::Gateway { peer_url } => {
+                    assert_eq!(
+                        inherited.network_config.networking_method,
+                        Some(NetworkingMethod::Manual as i32)
+                    );
+                    assert_eq!(inherited.network_config.peer_urls, vec![peer_url]);
+                }
+                NetworkMode::Standalone => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn member_empty_peer_urls_override_compiles_to_standalone() {
+        let mut candidate = intent();
+        candidate.members[1].peer_urls_override = Some(Vec::new());
+
+        let compiled = compile(&candidate).unwrap();
+        let standalone = compiled
+            .members
+            .iter()
+            .find(|member| member.device_id == DEVICE_A.to_string())
+            .unwrap();
+        let inherited = compiled
+            .members
+            .iter()
+            .find(|member| member.device_id == DEVICE_B.to_string())
+            .unwrap();
+
+        assert_eq!(
+            standalone.network_config.networking_method,
+            Some(NetworkingMethod::Standalone as i32)
+        );
+        assert_eq!(standalone.network_config.public_server_url, None);
+        assert!(standalone.network_config.peer_urls.is_empty());
+        assert_eq!(
+            inherited.network_config.networking_method,
+            Some(NetworkingMethod::Manual as i32)
+        );
+        assert_eq!(
+            inherited.network_config.peer_urls,
+            vec!["tcp://gateway.example.com:11010".to_owned()]
+        );
+    }
+
+    #[test]
+    fn member_peer_urls_override_validates_urls_and_derp_constraints() {
+        let mut invalid = intent();
+        invalid.members[1].peer_urls_override =
+            Some(vec!["bogus://gateway.example.com:11010".to_owned()]);
+        assert_eq!(
+            compile(&invalid),
+            Err(CompileError::InvalidUrl(
+                "bogus://gateway.example.com:11010".to_owned()
+            ))
+        );
+
+        let mut derp_with_creds = intent();
+        derp_with_creds.network_secret = "MeshSecret123456".to_owned();
+        derp_with_creds.members[1].peer_urls_override =
+            Some(vec!["derp://relay.example.com:443".to_owned()]);
+        assert!(matches!(
+            compile(&derp_with_creds),
+            Err(CompileError::InvalidDerp(reason))
+                if reason.contains("credentials are not supported")
+        ));
+
+        assert!(derp_with_creds.remove_device(DEVICE_B));
+        derp_with_creds.credentials.clear();
+        derp_with_creds.secure_mode = false;
+        assert!(matches!(
+            compile(&derp_with_creds),
+            Err(CompileError::InvalidMemberConfig { reason, .. })
+                if reason.contains("secure_mode")
+        ));
+
+        derp_with_creds.secure_mode = true;
+        let compiled = compile(&derp_with_creds).unwrap();
+        assert_eq!(
+            compiled.members[0].network_config.peer_urls,
+            vec!["derp://relay.example.com:443".to_owned()]
+        );
     }
 }
