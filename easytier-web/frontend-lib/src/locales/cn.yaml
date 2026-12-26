@@ -576,6 +576,11 @@ web:
     static_ip: 静态虚拟 IP
     static_ip_hint: 留空使用 DHCP；指定后该成员固定使用此 IP（/24）
     settings: 网络设置
+    network_defaults: 高级默认
+    network_defaults_hint: 此处设置作为全网络成员的默认配置下发；成员高级配置中明确设置的字段优先。未设置的项沿用核心默认值，不会以关闭状态下发。
+    network_defaults_reset: 重置为当前版本默认值
+    network_defaults_save: 保存高级默认
+    network_defaults_reset_done: 已采用服务端当前核心默认值，成员中与默认值相同的重复项已改为继承
     regenerate_secret: 重新生成网络密码
     danger_zone: 危险操作
     delete: 删除网络
