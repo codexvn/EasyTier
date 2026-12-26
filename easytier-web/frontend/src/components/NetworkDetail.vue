@@ -418,6 +418,11 @@ const saveSettings = async () => {
 // --- network advanced defaults (settings tab) ---
 
 const defaultsLoaded = ref(false);
+const defaultsPatch = ref<NetworkDefaults.NetworkConfigPatch>({
+    values: {} as NetworkTypes.NetworkConfig,
+    set_fields: [],
+    clear_fields: [],
+});
 const defaultsForm = ref<NetworkTypes.NetworkConfig>(NetworkTypes.DEFAULT_NETWORK_CONFIG());
 const defaultsBaseline = ref<NetworkTypes.NetworkConfig>(NetworkTypes.DEFAULT_NETWORK_CONFIG());
 const savingDefaults = ref(false);
@@ -429,6 +434,7 @@ const loadDefaultsForm = async () => {
     try {
         const patch = await api?.get_network_config_defaults(networkId.value);
         if (!patch || request !== defaultsRequest) return;
+        defaultsPatch.value = patch;
         defaultsForm.value = NetworkDefaults.draftFromPatch(patch);
         defaultsBaseline.value = NetworkDefaults.draftFromPatch(patch);
         defaultsLoaded.value = true;
@@ -441,9 +447,16 @@ const loadDefaultsForm = async () => {
 const saveDefaults = async () => {
     savingDefaults.value = true;
     try {
-        const patch = NetworkDefaults.patchFromDraft(defaultsBaseline.value, defaultsForm.value);
-        await api?.update_network_config_defaults(networkId.value, patch);
-        defaultsBaseline.value = NetworkDefaults.draftFromPatch(patch);
+        const patch = NetworkDefaults.patchFromDraft(
+            defaultsBaseline.value,
+            defaultsForm.value,
+            defaultsPatch.value,
+        );
+        const saved = await api?.update_network_config_defaults(networkId.value, patch);
+        const activePatch = saved ?? patch;
+        defaultsPatch.value = activePatch;
+        defaultsForm.value = NetworkDefaults.draftFromPatch(activePatch);
+        defaultsBaseline.value = NetworkDefaults.draftFromPatch(activePatch);
         await loadAll();
         toast.add({ severity: 'success', summary: t('web.network_detail.network_defaults'), detail: t('web.device_management.config_saved'), life: 2000 });
     } catch (e: any) {
@@ -458,6 +471,7 @@ const resetDefaults = async () => {
     try {
         const patch = await api?.reset_network_config_defaults(networkId.value);
         if (patch) {
+            defaultsPatch.value = patch;
             defaultsForm.value = NetworkDefaults.draftFromPatch(patch);
             defaultsBaseline.value = NetworkDefaults.draftFromPatch(patch);
         }
